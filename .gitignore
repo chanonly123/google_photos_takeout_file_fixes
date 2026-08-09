@@ -1,0 +1,22 @@
+# ExifTool is downloaded on first run (~35 MB binary + Perl lib tree)
+vendor/
+
+# Audit logs list the full path of every photo processed - keep them local
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local Claude Code settings (settings.json is shared, .local.json is not)
+.claude/settings.local.json
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
