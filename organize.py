@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy a Takeout library into year/month folders, dropping exact duplicates.
+"""Copy photo folders into one flat list of month folders, dropping duplicates.
 
     <dest>/2016_10_oct/IMG_20161012_200053.jpg
 
@@ -96,6 +96,21 @@ class HashCache:
             self.save()
         return digest
 
+    # Hash of the picture/video data alone, ignoring metadata. Two copies that
+    # differ only in their tags (e.g. people listed in another order) match here.
+    # Stored as a 4th field; "" means ExifTool can't hash that format.
+    def get_pixels(self, path: str) -> str | None:
+        hit = self.data.get(path)
+        return hit[3] if hit and len(hit) > 3 else None
+
+    def set_pixels(self, path: str, value: str):
+        hit = self.data.get(path)
+        if hit:
+            self.data[path] = hit[:3] + [value]
+            self.dirty += 1
+            if self.dirty >= 200:
+                self.save()
+
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -135,13 +150,18 @@ def month_dir(when: dt.datetime) -> str:
 # planning
 # --------------------------------------------------------------------------
 
-Item = collections.namedtuple("Item", "src size digest when date_source real")
+Item = collections.namedtuple("Item", "src size digest when date_source real pixels")
+
+
+KNOWN_TYPES = set().union(*takeout.EXT_FAMILY.values()) | takeout.VIDEO_TYPES
 
 
 def output_ext(it: Item, heic_to_jpeg: bool) -> tuple[str, str]:
     """-> (extension for the copy, how it is produced: copy | convert)."""
     ext = os.path.splitext(it.src)[1]
     real = it.real.upper()
+    if real not in KNOWN_TYPES:
+        return "", "unrecognised"  # corrupt, truncated, or not a photo/video at all
     if real in ("HEIC", "HEIF"):
         return (".jpg", "convert") if heic_to_jpeg else (ext, "copy")
     family = takeout.EXT_FAMILY.get(ext.lower().lstrip("."))
@@ -208,10 +228,34 @@ def build_plan(roots: list[str], dest: str, exe: str, tz: dt.timedelta, exclude:
         tags = tagmap.get(os.path.normcase(os.path.abspath(media)), {})
         when, source = capture_date(tags, meta, st.st_mtime, tz)
         real = str(tags.get("FileTypeExtension") or "")
-        items.append(Item(media, st.st_size, digest, when, source, real))
+        items.append(Item(media, st.st_size, digest, when, source, real, ""))
         if n % 25 == 0 or n == len(found):
             takeout.progress(n, len(found), "hashed")
     cache.save()
+
+    # ---- image-data hash ------------------------------------------------
+    todo = [it.src for it in items if cache.get_pixels(it.src) is None]
+    if todo:
+        print("Hashing image data only (finds copies whose metadata differs) ...")
+        with takeout.ExifTool(exe) as et:
+            for i in range(0, len(todo), 50):
+                chunk = todo[i:i + 50]
+                raw = et.execute("-j", "-m", "-charset", "filename=utf8",
+                                 "-api", "ImageHashType=SHA256", "-ImageDataHash", *chunk)
+                start, end = raw.find("["), raw.rfind("]")
+                try:
+                    recs = json.loads(raw[start:end + 1]) if start != -1 and end > start else []
+                except json.JSONDecodeError:
+                    recs = []
+                got = {os.path.normcase(os.path.abspath(r["SourceFile"])): r.get("ImageDataHash", "")
+                       for r in recs}
+                for p in chunk:
+                    value = got.get(os.path.normcase(os.path.abspath(p)))
+                    if value is not None:  # missing = read failed; retry next run
+                        cache.set_pixels(p, str(value))
+                takeout.progress(min(i + 50, len(todo)), len(todo), "files")
+        cache.save()
+    items = [it._replace(pixels=cache.get_pixels(it.src) or "") for it in items]
 
     # Live photos: a .MOV goes in the same month folder as its still.
     by_stem = {}
@@ -227,12 +271,14 @@ def build_plan(roots: list[str], dest: str, exe: str, tz: dt.timedelta, exclude:
     ]
 
     # ---- de-duplicate ---------------------------------------------------
+    # Same image data = same photo, even if the tags differ; formats ExifTool
+    # can't hash fall back to the whole-file hash.
     groups: dict[str, list[Item]] = collections.defaultdict(list)
     for it in items:
-        groups[it.digest].append(it)
+        groups["px:" + it.pixels if it.pixels else "file:" + it.digest].append(it)
 
     plan = []  # (item, dest_path or "", status, kept_copy_of)
-    used: dict[str, str] = {}  # lowercased dest path -> digest
+    used: dict[str, str] = {}  # lowercased dest path -> group key
     for digest, group in sorted(groups.items(), key=lambda g: min(i.src for i in g[1])):
         group.sort(key=lambda it: keeper_rank(it.src))
         keep = group[0]
@@ -241,6 +287,9 @@ def build_plan(roots: list[str], dest: str, exe: str, tz: dt.timedelta, exclude:
         folder = os.path.join(dest, month_dir(when))
         stem = os.path.splitext(os.path.basename(keep.src))[0]
         ext, how = output_ext(keep, heic_to_jpeg)
+        if how == "unrecognised":
+            plan.extend((it, "", "unrecognised", "") for it in group)
+            continue
         target, k = os.path.join(folder, stem + ext), 1
         while used.get(target.lower(), digest) != digest:
             k += 1
@@ -380,7 +429,9 @@ def main() -> int:
                     help="top-level folder to leave out, e.g. 'Medicines' (repeatable)")
     ap.add_argument("--keep-heic", action="store_true",
                     help="copy HEIC as-is instead of converting to best-quality JPEG")
-    ap.add_argument("--report", default="organize_plan.csv", help="CSV plan/log path")
+    ap.add_argument("--report", default=None,
+                    help="CSV log path (default: _organize_report.csv in the output folder "
+                         "with --apply, organize_plan.csv here for a dry run)")
     ap.add_argument("--cache", default="organize_hashes.json", help="hash cache path")
     args = ap.parse_args()
     if isinstance(args.tz, str):
@@ -408,16 +459,25 @@ def main() -> int:
     cache = HashCache(os.path.abspath(args.cache))
     guard = IOGuard()
     results: dict[str, str] = {}
+    plan: list = []
     try:
         plan = build_plan(roots, dest, exe, args.tz, set(args.exclude), cache, guard,
                           not args.keep_heic)
 
         copies = [p for p in plan if p[2] in ("copy", "convert")]
+        for it, _, status, _ in plan:
+            if status == "unrecognised":
+                results[it.src] = (f"error: not a readable photo/video "
+                                   f"(detected type: {it.real or 'unknown'}) - not copied")
+        bad = sum(1 for p in plan if p[2] == "unrecognised")
+        if bad:
+            print(f"  {bad} files are not readable photos/videos and are not copied "
+                  "(listed in the error log)")
         dups = [p for p in plan if p[2] == "duplicate"]
         dup_bytes = sum(p[0].size for p in dups)
         print("\n--- plan ---")
         print(f"  {len(copies):6d}  unique files to copy ({sum(p[0].size for p in copies) / 1e9:.1f} GB)")
-        print(f"  {len(dups):6d}  exact duplicates left out ({dup_bytes / 1e9:.1f} GB)")
+        print(f"  {len(dups):6d}  duplicates left out (identical image data, {dup_bytes / 1e9:.1f} GB)")
         src_counts = collections.Counter(p[0].date_source for p in copies)
         for s, n in src_counts.most_common():
             print(f"          {n:6d} dated from {s}")
@@ -468,25 +528,56 @@ def main() -> int:
                 print(f"  {n:6d}  {s}")
         else:
             print("\nDry run - nothing copied. Re-run with --apply to copy.")
+        code = 1 if any(r.startswith("error") for r in results.values()) else 0
     except DriveLost as exc:
         print(f"\n\nSTOPPED: the drive seems to have disconnected.\n  {exc}\n"
               "Reconnect it and re-run the same command; finished work is kept.")
-        cache.save()
-        return 3
+        code = 3
     finally:
         cache.save()
 
-    with open(args.report, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(["source", "status", "destination", "duplicate_of", "capture_local",
-                    "date_source", "bytes", "sha256", "copy_result"])
-        for it, target, status, of in plan:
-            w.writerow([it.src, status, target, of, it.when.strftime("%Y-%m-%d %H:%M:%S"),
-                        it.date_source, it.size, it.digest, results.get(it.src, "")])
-        for path, err in guard.failed:
-            w.writerow([path, "unreadable", "", "", "", "", "", "", err])
-    print(f"\nPlan/log: {os.path.abspath(args.report)}")
-    return 1 if any(r.startswith("error") for r in results.values()) else 0
+    write_logs(plan, results, guard, args.report or (
+        os.path.join(dest, "_organize_report.csv") if args.apply else "organize_plan.csv"))
+    return code
+
+
+LOG_HEADER = ["source", "status", "destination", "duplicate_of", "capture_local",
+              "date_source", "bytes", "sha256", "result"]
+
+
+def write_logs(plan, results: dict[str, str], guard: IOGuard, report: str) -> None:
+    """Full report, plus a separate list of every file that failed.
+
+    Errors are retried simply by running the same command again: finished
+    files are skipped, so only the failed ones are attempted.
+    """
+    rows = [[it.src, status, target, of, it.when.strftime("%Y-%m-%d %H:%M:%S"),
+             it.date_source, it.size, it.digest, results.get(it.src, "")]
+            for it, target, status, of in plan]
+    rows += [[path, "unreadable", "", "", "", "", "", "", f"error: {err}"]
+             for path, err in guard.failed]
+    errors = [r for r in rows if r[-1].startswith("error")]
+
+    def dump(path: str, body: list) -> str:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(LOG_HEADER)
+            w.writerows(body)
+        return os.path.abspath(path)
+
+    err_path = os.path.join(os.path.dirname(os.path.abspath(report)), "_organize_errors.csv")
+    for rep, errp in ((report, err_path),
+                      ("organize_report.csv", "organize_errors.csv")):  # drive gone: save locally
+        try:
+            print(f"\nReport: {dump(rep, rows)}")
+            if errors:
+                print(f"Errors ({len(errors)}): {dump(errp, errors)}")
+            elif os.path.exists(errp):
+                os.remove(errp)  # a clean re-run clears the old error list
+            return
+        except OSError as exc:
+            print(f"\nCould not write the log to {rep}: {exc}")
 
 
 if __name__ == "__main__":
